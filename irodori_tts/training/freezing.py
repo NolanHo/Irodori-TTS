@@ -55,6 +55,45 @@ def _train_only(model: torch.nn.Module, prefixes: tuple[str, ...]) -> FreezeCoun
     return FreezeCounts(trainable, frozen)
 
 
+# Top-level modules updated during Stage-1 multilingual text-encoder alignment.
+TEXT_ALIGNMENT_TRAINABLE_PREFIXES = (
+    "pretrained_text_backbone.",
+    "pretrained_caption_backbone.",
+    "text_encoder.",
+    "text_norm.",
+    "caption_encoder.",
+    "caption_norm.",
+    "style_encoder.",
+    "style_norm.",
+)
+TEXT_ALIGNMENT_BLOCK_KV_SUBSTRINGS = (
+    ".wk_text.",
+    ".wv_text.",
+    ".wk_voice.",
+    ".wv_voice.",
+    ".wk_style.",
+    ".wv_style.",
+)
+
+
+def freeze_for_text_alignment(model: torch.nn.Module) -> FreezeCounts:
+    """Freeze acoustic DiT, speaker, and prefix encoders; train only the new text/caption
+    encoders, their projectors/norms, and the DiT blocks' text/voice/style K/V projections."""
+    trainable = 0
+    frozen = 0
+    for name, parameter in model.named_parameters():
+        canon = _canonical_parameter_key(name)
+        should_train = canon.startswith(TEXT_ALIGNMENT_TRAINABLE_PREFIXES) or any(
+            sub in canon for sub in TEXT_ALIGNMENT_BLOCK_KV_SUBSTRINGS
+        )
+        parameter.requires_grad_(should_train)
+        if should_train:
+            trainable += parameter.numel()
+        else:
+            frozen += parameter.numel()
+    return FreezeCounts(trainable, frozen)
+
+
 def freeze_for_meanflow(model: torch.nn.Module) -> FreezeCounts:
     """Freeze non-DiT modules; MeanFlow updates the complete student DiT only."""
     return _train_only(model, MEANFLOW_TRAINABLE_PREFIXES)
@@ -99,5 +138,10 @@ def apply_train_mode_freeze(model: torch.nn.Module, train_cfg: TrainConfig) -> F
         counts = freeze_for_speaker_inversion(model)
         if counts.trainable == 0:
             raise RuntimeError("No Speaker Inversion parameters were found.")
+        return counts
+    if train_cfg.freeze_dit_for_alignment:
+        counts = freeze_for_text_alignment(model)
+        if counts.trainable == 0:
+            raise RuntimeError("No text-encoder alignment parameters were found.")
         return counts
     return None

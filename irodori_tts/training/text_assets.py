@@ -37,6 +37,8 @@ def find_run_tokenizer_dir(run: RunConfig, base: RunBase | None) -> Path | None:
                 "embedded text encoder config."
             )
         return tokenizer_dir
+    if run.train_cfg.allow_text_encoder_swap and run.resume is None:
+        return None
     if base is not None:
         checkpoint, text_encoder_config = base.path, base.checkpoint.text_encoder_config
     elif run.resume is not None and not train_config_uses_lora(run.train_cfg):

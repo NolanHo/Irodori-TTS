@@ -179,6 +179,7 @@ def apply_base_initialization(
     is_main_process: bool,
     reset_duration: bool = False,
     allow_new_tokens: bool = False,
+    allow_text_encoder_swap: bool = False,
     preloaded_checkpoint: LoadedCheckpoint | None = None,
     new_row_sources: list[list[int] | None] | None = None,
 ) -> None:
@@ -243,7 +244,19 @@ def apply_base_initialization(
         )
     # initialize() audits append-only vocabulary growth. Resume uses
     # the unmodified config comparison and forbids any ID changes.
-    comparison_cfg = replace(model_cfg, text_special_tokens=list(source_cfg.text_special_tokens))
+    if allow_text_encoder_swap:
+        comparison_cfg = replace(
+            model_cfg,
+            text_special_tokens=list(source_cfg.text_special_tokens),
+            text_tokenizer_repo=source_cfg.text_tokenizer_repo,
+            text_encoder_revision=source_cfg.text_encoder_revision,
+            text_vocab_size=source_cfg.text_vocab_size,
+            text_add_bos=source_cfg.text_add_bos,
+        )
+    else:
+        comparison_cfg = replace(
+            model_cfg, text_special_tokens=list(source_cfg.text_special_tokens)
+        )
     check_model_config_compatibility(init_path, source_cfg, comparison_cfg)
 
     audit = initialize(
@@ -251,6 +264,7 @@ def apply_base_initialization(
         {"model": base.state, "model_config": base.model_config},
         reset_duration=reset_duration,
         new_row_sources=new_row_sources,
+        allow_text_encoder_swap=allow_text_encoder_swap,
     )
     raw_model.initialization_audit = audit
     if is_main_process:

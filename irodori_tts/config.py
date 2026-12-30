@@ -189,6 +189,14 @@ class TrainConfig:
     text_condition_dropout: float = 0.1
     tag_dropout: float = 0.1
     speaker_condition_dropout: float = 0.1
+    # Multilingual / backbone transfer: keep newly loaded pretrained text & caption
+    # backbones + projectors when initializing from an RF checkpoint trained with a
+    # different text_tokenizer_repo / vocabulary, while copying the acoustic DiT,
+    # speaker reference encoder, and prefix encoder weights.
+    allow_text_encoder_swap: bool = False
+    # Stage-1 alignment freeze: train only the text/caption backbones, their
+    # projectors/norms, and the DiT blocks' text/voice/style K/V projections.
+    freeze_dit_for_alignment: bool = False
     speaker_inversion_enabled: bool = False
     speaker_inversion_tokens: int = 16
     speaker_inversion_init_std: float = 0.02

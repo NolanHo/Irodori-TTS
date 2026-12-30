@@ -218,7 +218,26 @@ def initialize_control_token_rows(
     }
 
 
-def initialize(model, payload, *, reset_duration=True, new_row_sources=None):
+TEXT_ENCODER_SWAP_PREFIXES = (
+    "pretrained_text_backbone.",
+    "pretrained_caption_backbone.",
+    "text_encoder.",
+    "text_norm.",
+    "caption_encoder.",
+    "caption_norm.",
+    "style_encoder.",
+    "style_norm.",
+)
+
+
+def initialize(
+    model,
+    payload,
+    *,
+    reset_duration=True,
+    new_row_sources=None,
+    allow_text_encoder_swap=False,
+):
     """Load ``payload`` into ``model``; returns the audit of copied/fresh/discarded keys.
 
     ``payload`` holds the weights (``model``) and their ``model_config``, of a v5 RF model or
@@ -258,6 +277,9 @@ def initialize(model, payload, *, reset_duration=True, new_row_sources=None):
     for key, tensor in target.items():
         source_key = key
         if reset_duration and key.startswith("duration_predictor."):
+            fresh.append(key)
+            continue
+        if allow_text_encoder_swap and key.startswith(TEXT_ENCODER_SWAP_PREFIXES):
             fresh.append(key)
             continue
         if from_v41:
@@ -313,10 +335,24 @@ def initialize(model, payload, *, reset_duration=True, new_row_sources=None):
         used.add(source_key)
         copied.append((source_key, key))
     for key in source.keys() - used:
-        if not key.startswith("duration_predictor."):
-            raise ValueError(f"Unexpected unused initialization weight: {key}")
-        discarded.append(key)
+        if key.startswith("duration_predictor."):
+            discarded.append(key)
+            continue
+        if allow_text_encoder_swap and key.startswith(TEXT_ENCODER_SWAP_PREFIXES):
+            discarded.append(key)
+            continue
+        raise ValueError(f"Unexpected unused initialization weight: {key}")
     result = model.load_state_dict(converted, strict=False)
     if set(result.missing_keys) != set(fresh) or result.unexpected_keys:
         raise RuntimeError("Migration audit differs from actual load")
+    if allow_text_encoder_swap and new_row_sources is not None:
+        copied_rows = model.source_vocab_size if model.cfg.text_special_tokens_resolved else None
+        if copied_rows is not None and copied_rows == model.cfg.text_vocab_size:
+            weights = dict(model.named_parameters())
+            for key in sorted(embedding_keys):
+                expanded.append(
+                    initialize_control_token_rows(
+                        key, weights[key], weights[key][:copied_rows], new_row_sources
+                    )
+                )
     return {"copied": copied, "fresh": fresh, "discarded": discarded, "expanded": expanded}

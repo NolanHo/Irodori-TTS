@@ -136,7 +136,12 @@ def _initialize_weights(
     model_cfg, train_cfg = run.model_cfg, run.train_cfg
     preloaded = None if base is None else base.checkpoint
     uses_lora = train_config_uses_lora(train_cfg)
-    # Only full RF training may start from a base with fewer text control tokens.
+    allow_text_encoder_swap = (
+        train_cfg.allow_text_encoder_swap
+        and train_cfg.train_mode == "rf"
+        and not uses_lora
+        and not train_cfg.speaker_inversion_enabled
+    )
     allow_new_tokens = (
         train_cfg.train_mode == "rf" and not uses_lora and not train_cfg.speaker_inversion_enabled
     )
@@ -167,6 +172,7 @@ def _initialize_weights(
         is_main_process=is_main_process,
         reset_duration=train_cfg.train_mode == "duration_only",
         allow_new_tokens=allow_new_tokens,
+        allow_text_encoder_swap=allow_text_encoder_swap,
         preloaded_checkpoint=preloaded,
         new_row_sources=resolve_special_token_init(
             train_cfg.special_token_init,
@@ -261,6 +267,11 @@ def _freeze_for_train_mode(
             "Duration-only training enabled: "
             f"trainable={counts.trainable:,} frozen={counts.frozen:,}."
         )
+    if train_cfg.freeze_dit_for_alignment:
+        return (
+            "Text-encoder alignment freeze enabled (Stage 1): "
+            f"trainable={counts.trainable:,} frozen={counts.frozen:,}."
+        )
     return f"Speaker Inversion freeze applied: trainable={counts.trainable:,} frozen={counts.frozen:,}."
 
 
@@ -315,6 +326,9 @@ def build_training_model(
     if run.resume is not None and not train_config_uses_lora(train_cfg):
         backbone_config = run.resume.text_encoder_config
         load_backbone_weights = False
+    elif train_cfg.allow_text_encoder_swap and base is not None:
+        backbone_config = None
+        load_backbone_weights = True
     else:
         backbone_config = None if base is None else base.checkpoint.text_encoder_config
         load_backbone_weights = base is None
