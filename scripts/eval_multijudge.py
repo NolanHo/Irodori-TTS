@@ -371,8 +371,8 @@ class MultiJudgePanel:
         sv_clean = re.sub(r"<\|[^|]+\|>", "", sv_res).strip()
         sv_err = compute_err(item["text"], sv_clean, item["lang"])
 
-        # 4. Meta audiobox-aesthetics (PQ, CE, CU, PC)
-        ab = self.audiobox.forward([{"path": str(wav_path)}])[0]
+        # 4. Meta audiobox-aesthetics (PQ, CE, CU, PC) via in-memory tensor (avoids torchcodec!)
+        ab = self.audiobox.forward([{"path": torch.from_numpy(arr).unsqueeze(0), "sample_rate": int(sr)}])[0]
         ab_scores = {k: round(float(v), 3) for k, v in ab.items()}
 
         # 5. WavLM-SV speaker similarity
