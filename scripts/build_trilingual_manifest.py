@@ -60,6 +60,58 @@ EXPRESSO_STYLE_MAP: dict[str, tuple[str, str, str]] = {
     "default": ("", "", "Natural, relaxed conversational speech."),
 }
 
+# Map ElevenLabs Scribe non-verbal vocal events -> clean Irodori-TTS v5 Tier-1 tags
+SCRIBE_EVENT_MAP: dict[str, str] = {
+    "laughs": "[laugh]",
+    "laugh": "[laugh]",
+    "laughing": "[laughing]",
+    "laughter": "[laugh]",
+    "chuckles": "[chuckle]",
+    "chuckle": "[chuckle]",
+    "giggles": "[giggle]",
+    "giggle": "[giggle]",
+    "snickers": "[giggle]",
+    "sighs": "[sigh]",
+    "sigh": "[sigh]",
+    "gasps": "[gasp]",
+    "gasp": "[gasp]",
+    "whispers": "[whisper]",
+    "whisper": "[whisper]",
+    "coughs": "[cough]",
+    "clears throat": "[clears throat]",
+    "笑い": "[laugh]",
+    "笑い声": "[laugh]",
+    "ため息": "[sigh]",
+    "くすくす笑い": "[giggle]",
+}
+
+
+def normalize_scribe_text(text: str, events: str) -> str:
+    """Convert ElevenLabs Scribe inline [event] markers into Irodori-TTS vocal tags and drop
+    non-vocal environmental noise brackets (e.g. [music], [applause], table knocks)."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+
+    def _repl_bracket(m: re.Match) -> str:
+        inner = m.group(1).strip().lower()
+        for k, tag in SCRIBE_EVENT_MAP.items():
+            if k in inner:
+                return f" {tag} "
+        return " "
+
+    s = re.sub(r"\[([^\[\]]+)\]", _repl_bracket, s)
+    s = re.sub(r"<([^<>]+)>", _repl_bracket, s)
+    s = re.sub(r"\s+", " ", s).strip()
+    # If events_scribe had a vocal tag that wasn't inline, prepend it
+    ev = str(events or "").lower()
+    if "[" not in s and ev:
+        for k, tag in SCRIBE_EVENT_MAP.items():
+            if k in ev:
+                s = f"{tag} {s}"
+                break
+    return s
+
 
 def download_parallel(url: str, dst: Path, n_workers: int = 12, chunk_mb: int = 8) -> None:
     if dst.exists() and dst.stat().st_size > 10000:
@@ -241,6 +293,46 @@ def extract_items_from_parquet(
                     "speaker_id": spk,
                     "style_captions": ["A natural, clear Mandarin Chinese conversational delivery."],
                     "lang": "zh",
+                })
+            elif source_kind == "ja_emilia":
+                dnsmos = r.get("dnsmos")
+                pq_score = r.get("PQ")
+                if dnsmos is not None and float(dnsmos) < max(3.0, emilia_min_dnsmos - 0.1):
+                    continue
+                if pq_score is not None and float(pq_score) < 5.5:
+                    continue
+                raw_txt = r.get("text_scribe") or r.get("text_emilia") or r.get("text") or ""
+                txt = normalize_scribe_text(raw_txt, r.get("events_scribe") or "")
+                if len(txt) < 6 or not re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", txt):
+                    continue
+                spk_raw = r.get("speaker") or r.get("speaker_id") or ""
+                spk = f"ja_emilia:{str(spk_raw)[:48]}" if spk_raw else None
+                items.append({
+                    "audio_bytes": raw_bytes,
+                    "text": txt,
+                    "speaker_id": spk,
+                    "style_captions": ["A natural, conversational Japanese delivery."],
+                    "lang": "ja",
+                })
+            elif source_kind == "en_scribe":
+                dnsmos = r.get("dnsmos")
+                pq_score = r.get("PQ")
+                if dnsmos is not None and float(dnsmos) < 3.0:
+                    continue
+                if pq_score is not None and float(pq_score) < 5.5:
+                    continue
+                raw_txt = r.get("text_scribe") or r.get("text_emilia") or r.get("text") or ""
+                txt = normalize_scribe_text(raw_txt, r.get("events_scribe") or "")
+                if len(txt) < 6 or not re.search(r"[A-Za-z]", txt):
+                    continue
+                spk_raw = r.get("speaker") or r.get("speaker_id") or ""
+                spk = f"en_scribe:{str(spk_raw)[:48]}" if spk_raw else None
+                items.append({
+                    "audio_bytes": raw_bytes,
+                    "text": txt,
+                    "speaker_id": spk,
+                    "style_captions": ["Natural, spontaneous conversational English speech."],
+                    "lang": "en",
                 })
     return items
 
@@ -450,13 +542,15 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work-dir", default="/root/irodori_work/trilingual")
     ap.add_argument("--raw-dir", default=None, help="Optional shared raw parquet/tar cache dir")
-    ap.add_argument("--gpus", default="4,5,6,7")
+    ap.add_argument("--gpus", default="1,2,3,4,5,6,7")
     ap.add_argument("--expresso-shards", type=int, default=12)
     ap.add_argument("--libritts-shards", type=int, default=0)
+    ap.add_argument("--en-scribe-shards", type=int, default=0)
     ap.add_argument("--genshin-shards", type=int, default=14)
     ap.add_argument("--emilia-shards", type=int, default=4)
     ap.add_argument("--emilia-min-dnsmos", type=float, default=3.0)
     ap.add_argument("--azl-jp-clips", type=int, default=6000)
+    ap.add_argument("--ja-emilia-shards", type=int, default=0)
     ap.add_argument("--azl-sqlite", default="/root/irodori_work/ogura_refs/azl_meta/index.sqlite3")
     ap.add_argument("--chunk-shards", type=int, default=10, help="Parquet shards per streaming encode chunk")
     args = ap.parse_args()
@@ -517,6 +611,16 @@ def main() -> None:
         ]
         process_parquet_source("libritts_en", "libritts_en", specs)
 
+    # 2b. Emilia-YODAS EN ScribeEvents (EN spontaneous conversational + vocal tags)
+    if args.en_scribe_shards > 0:
+        specs = [
+            (url, raw_dir / f"en_scribe_{i:03d}.parquet")
+            for i, (_, url) in enumerate(
+                list_hf_parquet_urls("TTS-AGI/EN_Emilia_Yodas_ScribeEvents", "data")[: args.en_scribe_shards]
+            )
+        ]
+        process_parquet_source("en_scribe", "en_scribe", specs)
+
     # 3. Genshin-ZH (ZH anime studio)
     if args.genshin_shards > 0:
         specs = [
@@ -567,6 +671,16 @@ def main() -> None:
                 items.extend(extract_azl_items_from_local_tar(dst, rows))
             meta = encode_chunk_resumable(chunk_name, items, gpu_ids, work, lat_dir)
             all_chunk_metas.append(meta)
+
+    # 5b. Emilia-YODAS JA 266h (JA real-world male+female spontaneous conversation + Scribe transcripts)
+    if args.ja_emilia_shards > 0:
+        specs = [
+            (url, raw_dir / f"ja_emilia_{i}.parquet")
+            for i, (_, url) in enumerate(
+                list_hf_parquet_urls("MrDragonFox/JA_Emilia_Yodas_266h", "data")[: args.ja_emilia_shards]
+            )
+        ]
+        process_parquet_source("ja_emilia", "ja_emilia", specs)
 
     # 6. Merge & deterministic shuffle into train_manifest.jsonl
     all_lines: list[str] = []

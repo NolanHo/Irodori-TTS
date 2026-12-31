@@ -55,8 +55,8 @@ train:
   allow_text_encoder_swap: true
   freeze_dit_for_alignment: true
   batch_size: 24
-  gradient_accumulation_steps: 2
-  num_workers: 8
+  gradient_accumulation_steps: 1
+  num_workers: 6
   dataloader_persistent_workers: true
   dataloader_prefetch_factor: 4
   dataloader_cuda_prefetch: true
