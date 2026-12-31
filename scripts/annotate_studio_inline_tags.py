@@ -74,9 +74,31 @@ def clean_plain_for_cmp(text: str) -> str:
     return re.sub(r"[^\u4e00-\u9fff\u3040-\u30ffa-z0-9]", "", s)
 
 
+def sanitize_bracket_artifacts(text: str) -> str:
+    """Clean Qwen2-Audio formatting quirks like [[sigh]] or [emotion=NEUTRAL] into pure Irodori v5 tags."""
+    s = re.sub(r"\[\[([^\[\]]+)\]\]", r"[\1]", text)
+    emo_fix = {
+        "NEUTRAL": "",
+        "HAPPY": "[cheerful, bright]",
+        "SAD": "[sad, gentle]",
+        "ANGRY": "[angry, forceful]",
+        "SURPRISED": "[surprised, animated]",
+        "SURPRIED": "[surprised, animated]",
+        "FEARFUL": "[hesitant, nervous]",
+        "DISGUSTED": "[teasing, exasperated]",
+    }
+    def _fix_emo(m: re.Match) -> str:
+        val = m.group(1).strip().upper()
+        return emo_fix.get(val, "")
+    s = re.sub(r"\[\s*emotion\s*=\s*([^\[\]]+)\]", _fix_emo, s, flags=re.IGNORECASE)
+    s = re.sub(r"\[\s*event\s*=\s*([^\[\]]+)\]", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s
+
+
 def validate_and_sanitize_tagged(orig_plain: str, candidate: str) -> str | None:
     """Verify the LLM kept >=92% of the original spoken text verbatim and only used valid tags."""
-    cand = candidate.strip().strip('"').strip("'").strip()
+    cand = sanitize_bracket_artifacts(candidate.strip().strip('"').strip("'").strip())
     if not cand or len(cand) > len(orig_plain) * 2.4 + 40:
         return None
     # Reject invalid / unclosed angle tags
