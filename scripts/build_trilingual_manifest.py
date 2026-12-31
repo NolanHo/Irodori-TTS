@@ -3,15 +3,16 @@
 Sources (all ungated, high-expressiveness + multi-speaker):
   1. ylacombe/expresso (EN, 12 shards): studio expressive English with ground-truth
      whisper / laughing / happy / sad / confused / emphasis / enunciated style labels -> Irodori tags.
-  2. hanamizuki-ai/genshin-voice-v3.5-mandarin (ZH, N shards): studio Mandarin anime acting
+  2. parler-tts/libritts_r_filtered (EN, N shards of clean/train.clean.360): studio-clean
+     multi-speaker English (400+ speakers) for strong zero-shot English generalization.
+  3. hanamizuki-ai/genshin-voice-v3.5-mandarin (ZH, up to 67 shards): studio Mandarin anime acting
      with character speaker IDs & transcripts.
-  3. Closed-TTS/Emilia-ZH (ZH, N shards): diverse conversational Mandarin speakers.
-  4. Moear/AzurLane-Voice-20261118 (JA, via local index.sqlite3): studio Japanese anime voice acting
-     replay across 120+ seiyuu (prevents Japanese forgetting & keeps anime expressiveness sharp).
+  4. Closed-TTS/Emilia-ZH (ZH, N shards): diverse conversational Mandarin speakers (DNSMOS filtered).
+  5. Moear/AzurLane-Voice-20261118 (JA, via local index.sqlite3 + parallel tar shard cache):
+     up to 45,063 studio Japanese anime clips (~113h) across 500+ seiyuu/characters.
 
-Encodes all waveforms to 32-dim Semantic-DACVAE-Japanese-32dim latents in parallel across
-all visible GPUs (using PyAV, no system ffmpeg/torchcodec required) and writes a standard
-Irodori-TTS JSONL manifest ready for `torchrun train.py`.
+Streams in resumable chunks across all visible GPUs (using PyAV, no system ffmpeg/torchcodec
+required), keeps peak RAM low, and writes a shuffled Irodori-TTS JSONL manifest ready for `train.py`.
 """
 from __future__ import annotations
 
@@ -68,7 +69,7 @@ def download_parallel(url: str, dst: Path, n_workers: int = 12, chunk_mb: int = 
     with urllib.request.urlopen(req, timeout=30) as r:
         final_url = r.geturl()
         total = int(r.headers["Content-Length"])
-    tmp = dst.with_suffix(".part")
+    tmp = dst.with_suffix(dst.suffix + ".part")
     with open(tmp, "wb") as f:
         f.truncate(total)
     chunk = chunk_mb * 1024 * 1024
@@ -76,12 +77,12 @@ def download_parallel(url: str, dst: Path, n_workers: int = 12, chunk_mb: int = 
 
     def fetch(rng: tuple[int, int]) -> None:
         s, e = rng
-        for att in range(5):
+        for att in range(6):
             try:
                 rq = urllib.request.Request(
                     final_url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={s}-{e}"}
                 )
-                with urllib.request.urlopen(rq, timeout=45) as resp:
+                with urllib.request.urlopen(rq, timeout=60) as resp:
                     d = resp.read()
                 if len(d) != (e - s + 1):
                     raise RuntimeError(f"Short read {len(d)} != {e-s+1}")
@@ -90,7 +91,7 @@ def download_parallel(url: str, dst: Path, n_workers: int = 12, chunk_mb: int = 
                     f.write(d)
                 return
             except Exception:
-                if att == 4:
+                if att == 5:
                     raise
                 time.sleep(1.5 * (att + 1))
 
@@ -102,7 +103,7 @@ def download_parallel(url: str, dst: Path, n_workers: int = 12, chunk_mb: int = 
 def list_hf_parquet_urls(repo: str, subdir: str) -> list[tuple[str, str]]:
     u = f"https://huggingface.co/api/datasets/{repo}/tree/main/{subdir}"
     items = json.loads(
-        urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "curl/8.0"}), timeout=20).read()
+        urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "curl/8.0"}), timeout=25).read()
     )
     out = []
     for it in sorted(items, key=lambda x: x.get("path", "")):
@@ -110,6 +111,14 @@ def list_hf_parquet_urls(repo: str, subdir: str) -> list[tuple[str, str]]:
         if p.endswith(".parquet"):
             out.append((Path(p).name, f"https://huggingface.co/datasets/{repo}/resolve/main/{p}"))
     return out
+
+
+def list_libritts_clean360_urls() -> list[tuple[str, str]]:
+    u = "https://huggingface.co/api/datasets/parler-tts/libritts_r_filtered/parquet/clean/train.clean.360"
+    urls = json.loads(
+        urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "curl/8.0"}), timeout=25).read()
+    )
+    return [(f"libritts_clean360_{i:03d}.parquet", url) for i, url in enumerate(urls)]
 
 
 def decode_audio_pyav(raw_bytes: bytes) -> tuple[np.ndarray, int]:
@@ -159,9 +168,10 @@ def heuristic_anime_tag(text: str, lang: str) -> tuple[str, list[str] | None]:
     return t, None
 
 
-def extract_items_from_parquet(pq_path: Path, source_kind: str) -> list[dict[str, Any]]:
+def extract_items_from_parquet(
+    pq_path: Path, source_kind: str, *, emilia_min_dnsmos: float = 3.0
+) -> list[dict[str, Any]]:
     pf = pq.ParquetFile(pq_path)
-    cols = pf.schema_arrow.names
     items: list[dict[str, Any]] = []
     for rg in range(pf.num_row_groups):
         rows = pf.read_row_group(rg).to_pylist()
@@ -185,6 +195,22 @@ def extract_items_from_parquet(pq_path: Path, source_kind: str) -> list[dict[str
                     "style_captions": [cap],
                     "lang": "en",
                 })
+            elif source_kind == "libritts_en":
+                txt = clean_dialogue_text(
+                    r.get("text_normalized") or r.get("text_original") or r.get("text") or ""
+                )
+                if len(txt) < 6 or not re.search(r"[A-Za-z]", txt):
+                    continue
+                spk_raw = r.get("speaker_id") or r.get("speaker") or ""
+                if not spk_raw:
+                    continue
+                items.append({
+                    "audio_bytes": raw_bytes,
+                    "text": txt,
+                    "speaker_id": f"libritts_en:{spk_raw}",
+                    "style_captions": ["Clear, natural studio-recorded English narration."],
+                    "lang": "en",
+                })
             elif source_kind == "genshin_zh":
                 if str(r.get("language") or "CHS").upper() not in ("CHS", "ZH", "CN"):
                     continue
@@ -202,7 +228,7 @@ def extract_items_from_parquet(pq_path: Path, source_kind: str) -> list[dict[str
                 })
             elif source_kind == "emilia_zh":
                 dnsmos = r.get("dnsmos")
-                if dnsmos is not None and float(dnsmos) < 3.0:
+                if dnsmos is not None and float(dnsmos) < emilia_min_dnsmos:
                     continue
                 txt = clean_dialogue_text(r.get("text") or r.get("transcription") or r.get("transcript") or "")
                 if len(txt) < 4 or not re.search(r"[\u4e00-\u9fff]", txt):
@@ -219,10 +245,9 @@ def extract_items_from_parquet(pq_path: Path, source_kind: str) -> list[dict[str
     return items
 
 
-def fetch_azurlane_jp_items(sqlite_path: Path, max_clips: int = 5000) -> list[dict[str, Any]]:
-    if not sqlite_path.exists():
-        print(f"[azl] SQLite not found: {sqlite_path}, skipping JP AzurLane.", flush=True)
-        return []
+def query_azurlane_jp_by_shard(sqlite_path: Path, max_clips: int) -> dict[str, list[dict[str, Any]]]:
+    if not sqlite_path.exists() or max_clips <= 0:
+        return {}
     conn = sqlite3.connect(str(sqlite_path))
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
@@ -237,69 +262,58 @@ def fetch_azurlane_jp_items(sqlite_path: Path, max_clips: int = 5000) -> list[di
         """
     ).fetchall()
     conn.close()
-    # Stratify across characters so every character has multiple clips (good for speaker reference!)
-    by_char: dict[str, list[dict]] = {}
-    for r in rows:
-        cid = str(r["character_id"])
-        by_char.setdefault(cid, []).append(dict(r))
-    # Prioritize characters with >= 15 clips (includes Ogura Yui, Kugimiya, Sakura, Kayano, Hayami, Yuuki, etc.)
-    rich_chars = [c for c, lst in by_char.items() if len(lst) >= 15]
-    random.Random(42).shuffle(rich_chars)
-    selected: list[dict] = []
-    # Always include our favorite seiyuu first!
-    priority = ["30801", "30201", "20705", "40303", "30312", "30129", "30707", "10117", "10703", "30708", "20212", "20703"]
-    ordered_chars = [c for c in priority if c in by_char] + [c for c in rich_chars if c not in priority]
-    for cid in ordered_chars:
-        clips = by_char[cid]
-        random.Random(cid).shuffle(clips)
-        for r in clips[:45]:
-            selected.append(r)
+    all_rows = [dict(r) for r in rows]
+    if len(all_rows) > max_clips:
+        # Stratify by character while keeping priority seiyuu first
+        by_char: dict[str, list[dict]] = {}
+        for r in all_rows:
+            by_char.setdefault(str(r["character_id"]), []).append(r)
+        priority = ["30801", "30201", "20705", "40303", "30312", "30129", "30707", "10117", "10703", "30708", "20212", "20703"]
+        rich_chars = [c for c, lst in by_char.items() if len(lst) >= 10]
+        random.Random(42).shuffle(rich_chars)
+        ordered = [c for c in priority if c in by_char] + [c for c in rich_chars if c not in priority]
+        selected: list[dict] = []
+        cap_per_char = max(45, (max_clips // max(len(ordered), 1)) + 20)
+        for cid in ordered:
+            clips = list(by_char[cid])
+            random.Random(cid).shuffle(clips)
+            selected.extend(clips[:cap_per_char])
             if len(selected) >= max_clips:
                 break
-        if len(selected) >= max_clips:
-            break
+        all_rows = selected[:max_clips]
 
-    print(f"[azl] Fetching {len(selected)} studio JP anime clips across {len({r['character_id'] for r in selected})} characters ...", flush=True)
+    by_shard: dict[str, list[dict[str, Any]]] = {}
+    for r in all_rows:
+        by_shard.setdefault(str(r["shard_path"]), []).append(r)
+    return by_shard
+
+
+def extract_azl_items_from_local_tar(tar_path: Path, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-
-    def _get(r: dict) -> dict[str, Any] | None:
-        off, sz = int(r["member_offset"]), int(r["byte_size"])
-        url = "https://huggingface.co/datasets/Moear/AzurLane-Voice-20261118/resolve/main/" + r["shard_path"]
-        for att in range(3):
-            try:
-                rq = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={off}-{off+sz-1}"})
-                raw = urllib.request.urlopen(rq, timeout=15).read()
-                if raw[:4] not in (b"OggS", b"fLaC", b"RIFF"):
-                    return None
-                txt = clean_dialogue_text(r["game_text_ja"])
-                if len(txt) < 6:
-                    return None
-                tagged, style_caps = heuristic_anime_tag(txt, "ja")
-                return {
-                    "audio_bytes": raw,
-                    "text": tagged,
-                    "speaker_id": f"azl_jp:{r['character_id']}",
-                    "style_captions": style_caps,
-                    "lang": "ja",
-                }
-            except Exception:
-                if att == 2:
-                    return None
-                time.sleep(0.5 * (att + 1))
-        return None
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
-        for i, res in enumerate(ex.map(_get, selected), 1):
-            if res is not None:
-                out.append(res)
-            if i % 1000 == 0:
-                print(f"  [azl] fetched {len(out)}/{i} ...", flush=True)
-    print(f"[azl] READY: {len(out)} JP anime clips", flush=True)
+    with open(tar_path, "rb") as f:
+        for r in rows:
+            off, sz = int(r["member_offset"]), int(r["byte_size"])
+            f.seek(off)
+            raw = f.read(sz)
+            if raw[:4] not in (b"OggS", b"fLaC", b"RIFF"):
+                continue
+            txt = clean_dialogue_text(r["game_text_ja"])
+            if len(txt) < 6:
+                continue
+            tagged, style_caps = heuristic_anime_tag(txt, "ja")
+            out.append({
+                "audio_bytes": raw,
+                "text": tagged,
+                "speaker_id": f"azl_jp:{r['character_id']}",
+                "style_captions": style_caps,
+                "lang": "ja",
+            })
     return out
 
 
 def _gpu_encode_worker(
     gpu_idx: int,
+    chunk_name: str,
     shard_items: list[tuple[int, dict[str, Any]]],
     latent_dir: str,
     manifest_base: str,
@@ -309,7 +323,8 @@ def _gpu_encode_worker(
 
     device = f"cuda:{gpu_idx}"
     codec = DACVAECodec.load(repo_id=CODEC_REPO, device=device, dtype=torch.float32)
-    ldir = Path(latent_dir)
+    ldir = Path(latent_dir) / chunk_name
+    ldir.mkdir(parents=True, exist_ok=True)
     written = 0
     total_sec = 0.0
     by_lang = {"zh": 0, "ja": 0, "en": 0}
@@ -347,109 +362,243 @@ def _gpu_encode_worker(
                 written += 1
                 total_sec += dur
                 by_lang[item["lang"]] = by_lang.get(item["lang"], 0) + 1
-                if written % 500 == 0:
+                if written % 1000 == 0:
                     print(
-                        f"  [gpu {gpu_idx}] encoded {written}/{len(shard_items)} "
+                        f"  [{chunk_name} gpu {gpu_idx}] {written}/{len(shard_items)} "
                         f"({total_sec/3600:.2f}h, {written/max(time.time()-t0,1):.1f} clips/s)",
                         flush=True,
                     )
             except Exception:
                 skipped += 1
-    return {"gpu": gpu_idx, "written": written, "skipped": skipped, "hours": round(total_sec / 3600.0, 2), "by_lang": by_lang}
+    return {
+        "chunk": chunk_name,
+        "gpu": gpu_idx,
+        "written": written,
+        "skipped": skipped,
+        "hours": round(total_sec / 3600.0, 2),
+        "by_lang": by_lang,
+    }
+
+
+def encode_chunk_resumable(
+    chunk_name: str,
+    items: list[dict[str, Any]],
+    gpu_ids: list[int],
+    work: Path,
+    lat_dir: Path,
+) -> dict[str, Any]:
+    chunks_dir = work / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    done_jsonl = chunks_dir / f"{chunk_name}.done.jsonl"
+    done_meta = chunks_dir / f"{chunk_name}.done.json"
+    if done_jsonl.exists() and done_meta.exists():
+        meta = json.loads(done_meta.read_text(encoding="utf-8"))
+        print(f"  [resume] skipping completed chunk {chunk_name}: {meta['written']} clips ({meta['hours']}h)", flush=True)
+        return meta
+
+    if not items:
+        done_jsonl.write_text("", encoding="utf-8")
+        meta = {"chunk": chunk_name, "written": 0, "skipped": 0, "hours": 0.0, "by_lang": {"zh": 0, "ja": 0, "en": 0}}
+        done_meta.write_text(json.dumps(meta), encoding="utf-8")
+        return meta
+
+    t0 = time.time()
+    indexed = list(enumerate(items))
+    shards = [indexed[i :: len(gpu_ids)] for i in range(len(gpu_ids))]
+    part_files = [str(chunks_dir / f"{chunk_name}_g{g}.tmp.jsonl") for g in gpu_ids]
+
+    ctx = mp.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=len(gpu_ids), mp_context=ctx) as ex:
+        futs = [
+            ex.submit(_gpu_encode_worker, g, chunk_name, sh, str(lat_dir), str(work), pf)
+            for g, sh, pf in zip(gpu_ids, shards, part_files)
+        ]
+        stats = [f.result() for f in futs]
+
+    tmp_merged = chunks_dir / f"{chunk_name}.merged.tmp.jsonl"
+    written = 0
+    with tmp_merged.open("w", encoding="utf-8") as fout:
+        for pf in part_files:
+            with open(pf, "r", encoding="utf-8") as fin:
+                for line in fin:
+                    fout.write(line)
+                    written += 1
+            os.unlink(pf)
+    tmp_merged.rename(done_jsonl)
+
+    by_lang = {"zh": 0, "ja": 0, "en": 0}
+    for s in stats:
+        for k, v in s["by_lang"].items():
+            by_lang[k] = by_lang.get(k, 0) + v
+    meta = {
+        "chunk": chunk_name,
+        "written": written,
+        "skipped": sum(s["skipped"] for s in stats),
+        "hours": round(sum(s["hours"] for s in stats), 2),
+        "by_lang": by_lang,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    done_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(
+        f"  [chunk done] {chunk_name}: {written} clips ({meta['hours']}h, {by_lang}) in {meta['elapsed_sec']}s",
+        flush=True,
+    )
+    return meta
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work-dir", default="/root/irodori_work/trilingual")
-    ap.add_argument("--gpus", default="3,4,5,6,7")
+    ap.add_argument("--raw-dir", default=None, help="Optional shared raw parquet/tar cache dir")
+    ap.add_argument("--gpus", default="4,5,6,7")
     ap.add_argument("--expresso-shards", type=int, default=12)
+    ap.add_argument("--libritts-shards", type=int, default=0)
     ap.add_argument("--genshin-shards", type=int, default=14)
-    ap.add_argument("--emilia-shards", type=int, default=2)
-    ap.add_argument("--azl-jp-clips", type=int, default=5000)
+    ap.add_argument("--emilia-shards", type=int, default=4)
+    ap.add_argument("--emilia-min-dnsmos", type=float, default=3.0)
+    ap.add_argument("--azl-jp-clips", type=int, default=6000)
     ap.add_argument("--azl-sqlite", default="/root/irodori_work/ogura_refs/azl_meta/index.sqlite3")
+    ap.add_argument("--chunk-shards", type=int, default=10, help="Parquet shards per streaming encode chunk")
     args = ap.parse_args()
 
     work = Path(args.work_dir)
-    raw_dir = work / "raw"
+    raw_dir = Path(args.raw_dir) if args.raw_dir else (work / "raw")
     lat_dir = work / "latents"
     raw_dir.mkdir(parents=True, exist_ok=True)
     lat_dir.mkdir(parents=True, exist_ok=True)
+    gpu_ids = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
 
     t_all = time.time()
-    # 1. Download parquet shards
-    dl_plan: list[tuple[str, Path, str]] = []
-    for name, url in list_hf_parquet_urls("ylacombe/expresso", "read")[: args.expresso_shards]:
-        idx = name.split("-")[1]
-        dst = raw_dir / f"expresso_{int(idx)}.parquet"
-        dl_plan.append((url, dst, "expresso"))
-    for i, (name, url) in enumerate(list_hf_parquet_urls("hanamizuki-ai/genshin-voice-v3.5-mandarin", "data")[: args.genshin_shards]):
-        dst = raw_dir / f"genshin_zh_{i}.parquet"
-        dl_plan.append((url, dst, "genshin_zh"))
-    for i, (name, url) in enumerate(list_hf_parquet_urls("Closed-TTS/Emilia-ZH", "data")[: args.emilia_shards]):
-        dst = raw_dir / f"emilia_zh_{i}.parquet"
-        dl_plan.append((url, dst, "emilia_zh"))
+    all_chunk_metas: list[dict[str, Any]] = []
 
-    print(f"=== Step 1: Downloading {len(dl_plan)} parquet shards ===", flush=True)
-    for k, (url, dst, kind) in enumerate(dl_plan, 1):
-        t0 = time.time()
-        existed = dst.exists() and dst.stat().st_size > 10000
-        download_parallel(url, dst, n_workers=12, chunk_mb=8)
-        if not existed:
-            print(f"  [{k}/{len(dl_plan)}] {dst.name} ({dst.stat().st_size/1e6:.1f} MB) in {time.time()-t0:.1f}s", flush=True)
+    def process_parquet_source(
+        source_name: str,
+        source_kind: str,
+        shard_specs: list[tuple[str, Path]],
+    ) -> None:
+        if not shard_specs:
+            return
+        print(f"=== Source {source_name}: {len(shard_specs)} shards ===", flush=True)
+        for batch_i in range(0, len(shard_specs), args.chunk_shards):
+            sub = shard_specs[batch_i : batch_i + args.chunk_shards]
+            chunk_name = f"{source_name}_c{batch_i // args.chunk_shards:02d}"
+            done_jsonl = work / "chunks" / f"{chunk_name}.done.jsonl"
+            done_meta = work / "chunks" / f"{chunk_name}.done.json"
+            if done_jsonl.exists() and done_meta.exists():
+                meta = json.loads(done_meta.read_text(encoding="utf-8"))
+                print(f"  [resume] skipping {chunk_name}: {meta['written']} clips ({meta['hours']}h)", flush=True)
+                all_chunk_metas.append(meta)
+                continue
+            items: list[dict[str, Any]] = []
+            for url, dst in sub:
+                t0 = time.time()
+                existed = dst.exists() and dst.stat().st_size > 10000
+                download_parallel(url, dst, n_workers=12, chunk_mb=8)
+                if not existed:
+                    print(f"    dl {dst.name} ({dst.stat().st_size/1e6:.1f} MB) in {time.time()-t0:.1f}s", flush=True)
+                part = extract_items_from_parquet(dst, source_kind, emilia_min_dnsmos=args.emilia_min_dnsmos)
+                items.extend(part)
+            meta = encode_chunk_resumable(chunk_name, items, gpu_ids, work, lat_dir)
+            all_chunk_metas.append(meta)
 
-    # 2. Parse all parquets + fetch AzurLane JP replay
-    print("=== Step 2: Parsing trilingual clips ===", flush=True)
-    all_items: list[dict[str, Any]] = []
-    for _, dst, kind in dl_plan:
-        part = extract_items_from_parquet(dst, kind)
-        all_items.extend(part)
-        print(f"  parsed {dst.name:24s} -> +{len(part):5d} clips (total={len(all_items)})", flush=True)
+    # 1. Expresso (EN expressive)
+    if args.expresso_shards > 0:
+        specs = []
+        for name, url in list_hf_parquet_urls("ylacombe/expresso", "read")[: args.expresso_shards]:
+            idx = name.split("-")[1]
+            specs.append((url, raw_dir / f"expresso_{int(idx)}.parquet"))
+        process_parquet_source("expresso_en", "expresso", specs)
 
-    all_items.extend(fetch_azurlane_jp_items(Path(args.azl_sqlite), max_clips=args.azl_jp_clips))
-    random.Random(42).shuffle(all_items)
-    print(f"Total trilingual clips queued for DACVAE encoding: {len(all_items)}", flush=True)
-
-    # 3. Encode across all specified GPUs in parallel
-    gpu_ids = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
-    indexed = list(enumerate(all_items))
-    shards = [indexed[i :: len(gpu_ids)] for i in range(len(gpu_ids))]
-    part_files = [str(work / f"manifest_g{g}.jsonl") for g in gpu_ids]
-
-    print(f"=== Step 3: Encoding latents across {len(gpu_ids)} GPUs ({gpu_ids}) ===", flush=True)
-    ctx = mp.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(max_workers=len(gpu_ids), mp_context=ctx) as ex:
-        futs = [
-            ex.submit(_gpu_encode_worker, g, sh, str(lat_dir), str(work), pf)
-            for g, sh, pf in zip(gpu_ids, shards, part_files)
+    # 2. LibriTTS-R Clean-360 (EN multi-speaker)
+    if args.libritts_shards > 0:
+        specs = [
+            (url, raw_dir / name)
+            for name, url in list_libritts_clean360_urls()[: args.libritts_shards]
         ]
-        stats = [f.result() for f in futs]
+        process_parquet_source("libritts_en", "libritts_en", specs)
 
-    # 4. Merge manifest
+    # 3. Genshin-ZH (ZH anime studio)
+    if args.genshin_shards > 0:
+        specs = [
+            (url, raw_dir / f"genshin_zh_{i}.parquet")
+            for i, (_, url) in enumerate(
+                list_hf_parquet_urls("hanamizuki-ai/genshin-voice-v3.5-mandarin", "data")[: args.genshin_shards]
+            )
+        ]
+        process_parquet_source("genshin_zh", "genshin_zh", specs)
+
+    # 4. Emilia-ZH (ZH diverse conversational)
+    if args.emilia_shards > 0:
+        specs = [
+            (url, raw_dir / f"emilia_zh_{i}.parquet")
+            for i, (_, url) in enumerate(
+                list_hf_parquet_urls("Closed-TTS/Emilia-ZH", "data")[: args.emilia_shards]
+            )
+        ]
+        process_parquet_source("emilia_zh", "emilia_zh", specs)
+
+    # 5. AzurLane JP (JA anime studio, downloaded by whole tar shard -> local seek!)
+    if args.azl_jp_clips > 0:
+        by_shard = query_azurlane_jp_by_shard(Path(args.azl_sqlite), max_clips=args.azl_jp_clips)
+        shard_list = sorted(by_shard.items())
+        azl_dir = raw_dir / "azl_tars"
+        azl_dir.mkdir(parents=True, exist_ok=True)
+        print(f"=== Source azl_jp: {len(shard_list)} tar shards ({sum(len(v) for _, v in shard_list)} clips) ===", flush=True)
+        tar_batch = 10
+        for batch_i in range(0, len(shard_list), tar_batch):
+            sub = shard_list[batch_i : batch_i + tar_batch]
+            chunk_name = f"azl_jp_c{batch_i // tar_batch:02d}"
+            done_jsonl = work / "chunks" / f"{chunk_name}.done.jsonl"
+            done_meta = work / "chunks" / f"{chunk_name}.done.json"
+            if done_jsonl.exists() and done_meta.exists():
+                meta = json.loads(done_meta.read_text(encoding="utf-8"))
+                print(f"  [resume] skipping {chunk_name}: {meta['written']} clips ({meta['hours']}h)", flush=True)
+                all_chunk_metas.append(meta)
+                continue
+            items: list[dict[str, Any]] = []
+            for shard_path, rows in sub:
+                url = "https://huggingface.co/datasets/Moear/AzurLane-Voice-20261118/resolve/main/" + shard_path
+                dst = azl_dir / Path(shard_path).name
+                t0 = time.time()
+                existed = dst.exists() and dst.stat().st_size > 10000
+                download_parallel(url, dst, n_workers=12, chunk_mb=8)
+                if not existed:
+                    print(f"    dl {dst.name} ({dst.stat().st_size/1e6:.1f} MB) in {time.time()-t0:.1f}s", flush=True)
+                items.extend(extract_azl_items_from_local_tar(dst, rows))
+            meta = encode_chunk_resumable(chunk_name, items, gpu_ids, work, lat_dir)
+            all_chunk_metas.append(meta)
+
+    # 6. Merge & deterministic shuffle into train_manifest.jsonl
+    all_lines: list[str] = []
+    for meta in all_chunk_metas:
+        p = work / "chunks" / f"{meta['chunk']}.done.jsonl"
+        if p.exists():
+            with p.open("r", encoding="utf-8") as fin:
+                all_lines.extend(line for line in fin if line.strip())
+    random.Random(42).shuffle(all_lines)
+
     final_manifest = work / "train_manifest.jsonl"
-    total_rows = 0
-    with final_manifest.open("w", encoding="utf-8") as fout:
-        for pf in part_files:
-            with open(pf, "r", encoding="utf-8") as fin:
-                for line in fin:
-                    fout.write(line)
-                    total_rows += 1
-            os.unlink(pf)
+    tmp_final = work / "train_manifest.tmp.jsonl"
+    with tmp_final.open("w", encoding="utf-8") as fout:
+        for line in all_lines:
+            fout.write(line if line.endswith("\n") else (line + "\n"))
+    tmp_final.rename(final_manifest)
 
-    tot_hours = round(sum(s["hours"] for s in stats), 2)
+    tot_hours = round(sum(m["hours"] for m in all_chunk_metas), 2)
     lang_totals = {"zh": 0, "ja": 0, "en": 0}
-    for s in stats:
-        for k, v in s["by_lang"].items():
+    for m in all_chunk_metas:
+        for k, v in m["by_lang"].items():
             lang_totals[k] = lang_totals.get(k, 0) + v
     summary = {
         "manifest": str(final_manifest),
-        "total_clips": total_rows,
+        "total_clips": len(all_lines),
         "total_hours": tot_hours,
         "by_lang": lang_totals,
         "elapsed_sec": round(time.time() - t_all, 1),
-        "gpu_stats": stats,
+        "chunks": all_chunk_metas,
     }
     (work / "dataset_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"=== DATASET COMPLETE in {summary['elapsed_sec']}s: {total_rows} clips ({tot_hours}h) {lang_totals} ===", flush=True)
+    print(f"=== DATASET COMPLETE in {summary['elapsed_sec']}s: {len(all_lines)} clips ({tot_hours}h) {lang_totals} ===", flush=True)
 
 
 if __name__ == "__main__":
