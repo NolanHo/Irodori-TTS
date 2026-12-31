@@ -32,11 +32,10 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import argparse
-import concurrent.futures
 import json
-import multiprocessing as mp
 import random
 import re
+import subprocess
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -125,7 +124,8 @@ def _worker_annotate(
     from funasr import AutoModel as FunASRAutoModel
     from irodori_tts.codec import DACVAECodec
 
-    device = f"cuda:{gpu_idx}"
+    # Worker subprocess is launched with CUDA_VISIBLE_DEVICES={gpu_idx}, so internal device is always cuda:0!
+    device = "cuda:0"
     v2_root = Path(v2_work_dir)
     out_p = Path(out_jsonl)
 
@@ -418,6 +418,9 @@ def main() -> None:
     ap.add_argument("--stitch-ja", type=int, default=8000)
     ap.add_argument("--stitch-en", type=int, default=4000)
     ap.add_argument("--no-qwen-audio", action="store_true")
+    ap.add_argument("--worker-gpu", type=int, default=None, help="Internal single-GPU worker mode")
+    ap.add_argument("--worker-rank", type=int, default=0)
+    ap.add_argument("--worker-world", type=int, default=1)
     args = ap.parse_args()
 
     v2_work = Path(args.v2_dir)
@@ -464,27 +467,58 @@ def main() -> None:
         flush=True,
     )
 
-    # 2. Fan out across all 7 GPUs for DSP full-band verification + SenseVoice + Qwen2-Audio inline tagging
+    # Single-GPU worker subprocess mode (invoked with CUDA_VISIBLE_DEVICES=<worker-gpu>)
+    if args.worker_gpu is not None:
+        my_shard = studio_recs[args.worker_rank :: args.worker_world]
+        out_pf = str(annot_dir / f"annot_g{args.worker_gpu}.jsonl")
+        st = _worker_annotate(
+            args.worker_gpu,
+            my_shard,
+            str(v2_work),
+            out_pf,
+            args.batch_size,
+            not args.no_qwen_audio,
+        )
+        (annot_dir / f"annot_g{args.worker_gpu}.stats.json").write_text(json.dumps(st), encoding="utf-8")
+        return
+
+    # 2. Fan out across all GPUs as isolated subprocesses (CUDA_VISIBLE_DEVICES=<g>)
     gpu_ids = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
-    shards = [studio_recs[i :: len(gpu_ids)] for i in range(len(gpu_ids))]
     part_files = [str(annot_dir / f"annot_g{g}.jsonl") for g in gpu_ids]
 
     t0 = time.time()
-    ctx = mp.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(max_workers=len(gpu_ids), mp_context=ctx) as ex:
-        futs = [
-            ex.submit(
-                _worker_annotate,
-                g,
-                sh,
-                str(v2_work),
-                pf,
-                args.batch_size,
-                not args.no_qwen_audio,
-            )
-            for g, sh, pf in zip(gpu_ids, shards, part_files)
+    procs: list[tuple[int, subprocess.Popen]] = []
+    for rank, g in enumerate(gpu_ids):
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(g)
+        cmd = [
+            sys.executable,
+            os.path.abspath(__file__),
+            "--v2-dir", str(v2_work),
+            "--v3-dir", str(v3_work),
+            "--batch-size", str(args.batch_size),
+            "--max-zh-clips", str(args.max_zh_clips),
+            "--max-ja-clips", str(args.max_ja_clips),
+            "--worker-gpu", str(g),
+            "--worker-rank", str(rank),
+            "--worker-world", str(len(gpu_ids)),
         ]
-        stats = [f.result() for f in futs]
+        if args.no_qwen_audio:
+            cmd.append("--no-qwen-audio")
+        procs.append((g, subprocess.Popen(cmd, env=env)))
+
+    failed = []
+    for g, p in procs:
+        rc = p.wait()
+        if rc != 0:
+            failed.append((g, rc))
+    if failed:
+        raise RuntimeError(f"Annotation workers failed: {failed}")
+    stats = [
+        json.loads((annot_dir / f"annot_g{g}.stats.json").read_text(encoding="utf-8"))
+        for g in gpu_ids
+        if (annot_dir / f"annot_g{g}.stats.json").exists()
+    ]
 
     print(f"=== Annotation finished in {time.time()-t0:.1f}s: {stats} ===", flush=True)
 

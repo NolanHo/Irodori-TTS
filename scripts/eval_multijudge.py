@@ -318,12 +318,12 @@ class MultiJudgePanel:
         prompt_txt = (
             f"You are a strict studio audio mastering & TTS judge. Listen carefully to this {lang.upper()} speech clip.\n"
             f"Intended script (with emotion/delivery tags in [] or <>): {target_text}\n"
-            "Rate each metric from 1.0 to 5.0 (5.0 = studio voice-actor perfection, 1.0 = broken/unusable):\n"
-            "- fullness: vocal warmth, studio richness, body, clear high-frequency air (not thin/muffled/YouTube-like)\n"
+            "Rate each metric honestly on a 1.0 to 5.0 scale with 0.1 precision (do NOT copy a default number; penalize any thinness, clipping, mispronunciation, or missed tag):\n"
+            "- fullness: vocal warmth, studio richness, body, clear high-frequency air (not thin/muffled)\n"
             "- no_distortion: absence of clipping, crackling, metallic artifacts, or harshness (5.0 = crystal clean)\n"
             "- expressiveness: natural acting, intonation, emotional liveliness\n"
             "- tag_adherence: how faithfully the speaker executes the [] / <> emotion, whisper, laugh, or pace tags\n"
-            "Output ONLY compact JSON: {\"fullness\":4.5,\"no_distortion\":4.5,\"expressiveness\":4.5,\"tag_adherence\":4.5,\"note\":\"short reason\"}"
+            "Output ONLY compact JSON with keys fullness, no_distortion, expressiveness, tag_adherence, note."
         )
         conversation = [
             {
